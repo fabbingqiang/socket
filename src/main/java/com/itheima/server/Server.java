@@ -1,117 +1,103 @@
 package com.itheima.server;
 
-import com.alibaba.fastjson.JSONObject;
-
-import java.io.IOException;
-import java.io.ObjectInputStream;
-import java.io.ObjectOutputStream;
+import java.io.*;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Scanner;
+import java.net.SocketException;
+import java.util.concurrent.*;
 
 public class Server {
+    private static final int PORT = 9001;
+    private static final int THREAD_POOL_SIZE = 10;
+    private static final int QUEUE_SIZE = 1; // 有界队列大小为1
+
     public static void main(String[] args) {
-        System.out.println("1");
-        try {
-            ServerSocket serverSocket = new ServerSocket(9001);
-            while (true){
+        System.out.println("服务端启动，监听端口: " + PORT);
+        System.out.println("线程池大小: " + THREAD_POOL_SIZE);
+        System.out.println("队列大小: " + QUEUE_SIZE + " (0表示直接拒绝)");
+
+        // 使用同步队列（零容量）和拒绝策略
+        ThreadPoolExecutor threadPool = new ThreadPoolExecutor(
+            THREAD_POOL_SIZE,           // 核心线程数
+            THREAD_POOL_SIZE,           // 最大线程数
+            0L, TimeUnit.MILLISECONDS,  // 空闲线程存活时间
+            new SynchronousQueue<>(),   // 同步队列：零容量，直接移交或拒绝
+            new ThreadPoolExecutor.AbortPolicy()  // 拒绝策略：抛出异常
+        );
+
+        try (ServerSocket serverSocket = new ServerSocket(PORT)) {
+            while (true) {
                 Socket socket = serverSocket.accept();
-                new Thread(new Server_send(socket)).start();
-                new Thread(new Server_listen(socket)).start();
+                System.out.println("[新连接] 客户端: " + socket.getRemoteSocketAddress());
+
+                try {
+                    threadPool.execute(new ClientHandler(socket));
+                } catch (RejectedExecutionException e) {
+                    System.err.println("[拒绝连接] 线程池已满，拒绝客户端: " + socket.getRemoteSocketAddress());
+                    socket.close();
+                }
             }
         } catch (IOException e) {
+            System.err.println("服务端异常: " + e.getMessage());
             e.printStackTrace();
+        } finally {
+            threadPool.shutdown();
         }
     }
 }
 
-class Server_listen implements Runnable {
+class ClientHandler implements Runnable {
     private Socket socket;
 
-    public Server_listen(Socket socket) {
+    public ClientHandler(Socket socket) {
         this.socket = socket;
     }
 
     @Override
     public void run() {
-        // 使用 try-with-resources 确保 ObjectInputStream 自动关闭
-        try (ObjectInputStream objectInputStream = new ObjectInputStream(socket.getInputStream())) {
-            System.out.println("客户端已连接：" + socket.getRemoteSocketAddress());
-
+        try (
+            ObjectInputStream in = new ObjectInputStream(socket.getInputStream());
+            ObjectOutputStream out = new ObjectOutputStream(socket.getOutputStream())
+        ) {
             while (true) {
                 try {
-                    // 阻塞读取对象，直到客户端发送数据或关闭连接
-                    Object obj = objectInputStream.readObject();
-                    System.out.println("收到消息：" + obj);
-                } catch (java.io.EOFException e) {
-                    // 客户端正常关闭连接（流结束），视为正常退出
-                    System.out.println("客户端正常断开连接");
+                    String msg = (String) in.readObject();
+                    System.out.println("[收到消息] " + socket.getRemoteSocketAddress() + ": " + msg);
+
+                    if ("bye".equalsIgnoreCase(msg)) {
+                        System.out.println("[断开连接] 客户端 " + socket.getRemoteSocketAddress() + " 发送 bye");
+                        out.writeObject("bye");
+                        out.flush();
+                        break;
+                    }
+
+                    out.writeObject(msg);
+                    out.flush();
+                    System.out.println("[回显消息] " + socket.getRemoteSocketAddress() + ": " + msg);
+
+                } catch (EOFException e) {
+                    System.out.println("[断开连接] 客户端 " + socket.getRemoteSocketAddress() + " 正常关闭");
                     break;
-                } catch (java.net.SocketException e) {
-                    // 处理 Connection reset 等网络异常，视为连接意外中断
-                    System.out.println("连接异常重置或关闭：" + e.getMessage());
+                } catch (SocketException e) {
+                    System.out.println("[断开连接] 客户端 " + socket.getRemoteSocketAddress() + " 异常断开: " + e.getMessage());
                     break;
                 }
             }
         } catch (Exception e) {
-            // 仅在其他非预期异常时打印堆栈（如序列化失败）
-            System.err.println("服务端处理异常：" + e.getMessage());
-            e.printStackTrace();
+            System.err.println("[处理异常] 客户端 " + socket.getRemoteSocketAddress() + ": " + e.getMessage());
         } finally {
-            // 确保最终关闭 Socket 释放资源
-            if (socket != null && !socket.isClosed()) {
-                try {
-                    socket.close();
-                    System.out.println("Socket 已关闭");
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
+            closeSocket();
         }
     }
-}
 
-
-class Server_send implements Runnable{
-    private Socket socket;
-
-    Server_send(Socket socket){
-        this.socket=socket;
-    }
-
-    @Override
-    public void run() {
-        try {
-            ObjectOutputStream objectOutputStream = new ObjectOutputStream(socket.getOutputStream());
-
-            Scanner scanner = new Scanner(System.in);
-            while (true){
-                System.out.println("input");
-                String string = scanner.nextLine();
-                
-                if ("exit".equals(string)) {
-                    break;
-                }
-
-                JSONObject jsonObject = new JSONObject();
-                jsonObject.put("type","msg");
-                jsonObject.put("content",string);
-
-                objectOutputStream.writeObject(jsonObject);
-                objectOutputStream.flush();
-            }
-
-        } catch (Exception e) {
-            e.printStackTrace();
-        } finally {
-            if (socket != null && !socket.isClosed()) {
-                try {
-                    socket.close();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
+    private void closeSocket() {
+        if (socket != null && !socket.isClosed()) {
+            try {
+                socket.close();
+                System.out.println("[资源清理] Socket 已关闭: " + socket.getRemoteSocketAddress());
+            } catch (IOException e) {
+                e.printStackTrace();
             }
         }
-
     }
 }
